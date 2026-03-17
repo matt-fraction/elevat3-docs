@@ -1,0 +1,544 @@
+# JIRA Epic: User Management & Authorization System
+
+## Epic Summary
+
+Implement a comprehensive role-based user management and authorization system with 4 roles (ADMIN, TEAM_LEAD, TEAM_MEMBER, SO_USER), tenant isolation for external users, team hierarchy, and a redesigned Admin Dashboard with user management and hotel management sections (table + grid views).
+
+## Epic Description
+
+The Elevat3 platform currently has a basic role system (Administrator, Moderator, User, Guest) with simple isAdmin/isOwnerOrAdmin middleware. This epic replaces it with a full RBAC system aligned to the RMS business model:
+
+- **ADMIN** — God mode, full platform configuration
+- **TEAM_LEAD (Senior RM)** — Player-coach, manages a pod of Team Members + own hotels
+- **TEAM_MEMBER (RM)** — Global internal read, edit only assigned hotels
+- **SO_USER (Stand Alone)** — Strict tenant isolation, sees only their subscribed hotels
+
+Key deliverables: new role hierarchy, team reporting structure, tenant isolation, redesigned Admin Dashboard UI (user management panel + hotel management with table/grid views grouped by brand), distro list automation, and password reset flows.
+
+---
+
+## Subtasks
+
+---
+
+### SUBTASK 1: [BE] Database Schema — Update User Table & Role Enum
+
+**Type:** Backend
+**Priority:** Highest (blocks everything)
+**Story Points:** 5
+
+**Description:**
+Migrate the `users` table to support the new role system and team hierarchy.
+
+**Current state** (`elevat3-api/src/db/drizzle/schema/schema.users.js`):
+- Role enum: `'Administrator', 'Moderator', 'User', 'Guest'`
+- No team hierarchy field
+- No last_login tracking
+
+**Required changes:**
+
+1. Create new Drizzle migration to:
+   - Change `role` enum from `('Administrator','Moderator','User','Guest')` to `('ADMIN','TEAM_LEAD','TEAM_MEMBER','SO_USER')`
+   - Add `reports_to_user_id` (varchar 7, FK to users.userId, nullable) — links TEAM_MEMBER to their TEAM_LEAD
+   - Add `last_login_date` (timestamp with timezone, nullable)
+2. Create a data migration script to map existing roles:
+   - `Administrator` to `ADMIN`
+   - `Moderator` to `TEAM_LEAD`
+   - `User` to `TEAM_MEMBER`
+   - `Guest` to `SO_USER`
+3. Update `schema.users.js` with new fields and enum
+4. Add index on `reports_to_user_id` for hierarchy queries
+
+**Acceptance Criteria:**
+- Migration runs cleanly on dev/staging/prod
+- Existing users are mapped to correct new roles
+- `reports_to_user_id` FK constraint works
+- `last_login_date` updates on each login
+- Rollback migration exists
+
+---
+
+### SUBTASK 2: [BE] Database Schema — Update Property/Hotel Table
+
+**Type:** Backend
+**Priority:** Highest (blocks hotel management UI)
+**Story Points:** 3
+
+**Description:**
+Add missing fields to the `properties` table per the design doc.
+
+**Current state** (`elevat3-api/src/db/drizzle/schema/schema.property.js`):
+- Already has: `isLighthouse`, `rmOwnerId`, `ownerGroupId`, `isActive`, `recipientsElevat3/recipientsClients` (jsonb)
+- Missing: `template`, `backup_template`, `start_date`, `end_date`
+
+**Required changes:**
+
+1. Add `template` (varchar 100, nullable) — enum-like values: 'Choice', 'Marriott', 'Hilton', 'Opera', etc.
+2. Add `backup_template` (varchar 100, nullable) — fallback report format
+3. Add `start_date` (date, nullable) — when service began
+4. Add `end_date` (date, nullable) — when service ended (marks inactive)
+5. Create Drizzle migration
+
+**Acceptance Criteria:**
+- Migration runs cleanly
+- New fields are accessible via existing property CRUD endpoints
+- Existing properties unaffected (all new fields nullable)
+
+---
+
+### SUBTASK 3: [BE] Authorization Middleware — Role-Based Access Control Overhaul
+
+**Type:** Backend
+**Priority:** Highest (blocks all authorization)
+**Story Points:** 8
+
+**Description:**
+Replace the current simple `isAdmin` / `isOwnerOrAdmin` middleware (`elevat3-api/src/middleware/index.js`) with a comprehensive RBAC system implementing the 4 authorization rules from the design doc.
+
+**Required changes:**
+
+1. **New middleware functions:**
+   - `authorizeRoles(...roles)` — generic role check middleware
+   - `canManageUsers` — ADMIN full access, TEAM_LEAD cluster only
+   - `canEditProperty(req)` — checks ownership/hierarchy rules
+   - `tenantIsolation` — SO_USER filter applied to all data queries
+2. **Implement the 4 backend logic rules:**
+   - **Tenant Isolation (SO_USER):** All queries filtered to `assigned_rm_id === user.id`
+   - **Internal Coverage (TEAM_MEMBER):** Read all non-SO_USER properties; write only where `assigned_rm_id === user.id`
+   - **Player-Coach (TEAM_LEAD):** Write where `assigned_rm_id === user.id` OR `assigned_rm.reports_to === user.id`
+   - **ADMIN:** Unrestricted
+3. **Update service layer** (`service.property.js`, `service.user.js`) to accept role-scoped query filters
+4. **Update controllers** to pass authenticated user context to services
+
+**Acceptance Criteria:**
+- SO_USER cannot see any data outside their assigned properties
+- TEAM_MEMBER can view all internal properties but only edit assigned ones
+- TEAM_LEAD can edit their own + subordinates' properties
+- ADMIN has unrestricted access
+- All existing endpoints respect new authorization rules
+- Unit tests for each authorization rule
+
+---
+
+### SUBTASK 4: [BE] User Management API — CRUD with Role Scoping
+
+**Type:** Backend
+**Priority:** High
+**Story Points:** 5
+
+**Description:**
+Update user CRUD endpoints (`elevat3-api/src/routes/route.user.js`, `elevat3-api/src/controllers/controller.user.js`, `elevat3-api/src/services/service.user.js`) to support role-scoped operations per the permissions matrix.
+
+**Required changes:**
+
+1. **Create User:**
+   - ADMIN: can create any role
+   - TEAM_LEAD: can create TEAM_MEMBER only (within their cluster)
+   - TEAM_MEMBER/SO_USER: denied
+2. **Edit User:**
+   - Same scoping as create
+   - TEAM_LEAD can only edit users where `reports_to_user_id === team_lead.id`
+3. **Assign Properties:**
+   - ADMIN: assign to anyone
+   - TEAM_LEAD: assign to subordinates only
+4. **Reset Passwords:**
+   - ADMIN: any user
+   - TEAM_LEAD: subordinates only
+   - Self-service: forgot password flow (already exists)
+5. **List Users:**
+   - ADMIN: all users
+   - TEAM_LEAD: self + subordinates
+   - Add filters: role, status (active/inactive), search by name/email
+6. **Update `last_login_date`** on successful login in `service.auth.js`
+
+**Acceptance Criteria:**
+- Role-scoped creation and editing enforced
+- TEAM_LEAD can only manage their pod
+- Assign properties endpoint respects role hierarchy
+- Password reset by admin/team_lead works
+- User list supports filter by role and status
+- last_login_date populates on login
+
+---
+
+### SUBTASK 5: [BE] Property API — Role-Scoped Queries & New Fields
+
+**Type:** Backend
+**Priority:** High
+**Story Points:** 5
+
+**Description:**
+Update property endpoints to return role-scoped data and support new fields.
+
+**Required changes:**
+
+1. **GET properties with filters** — apply role-based scoping:
+   - ADMIN: all properties
+   - TEAM_LEAD/TEAM_MEMBER: all internal (non-SO_USER) properties
+   - SO_USER: only `rmOwnerId === user.id`
+2. **Edit property** — apply write scoping:
+   - ADMIN: any property
+   - TEAM_LEAD: own + subordinates' properties
+   - TEAM_MEMBER/SO_USER: only assigned
+3. **Onboard new hotel** — ADMIN only (new endpoint or restrict existing POST)
+4. **Update property controller/service** to handle new fields: template, backup_template, start_date, end_date
+5. **Add hotel grouping endpoint**: GET properties grouped by brand with counts (property count, room count)
+
+**Acceptance Criteria:**
+- SO_USER never sees other tenants' data
+- Internal users see all internal properties for coverage
+- New fields editable through existing PUT endpoint
+- Hotel onboarding restricted to ADMIN
+- Brand-grouped endpoint returns correct counts
+
+---
+
+### SUBTASK 6: [BE] Distro List Automation
+
+**Type:** Backend
+**Priority:** Medium
+**Story Points:** 3
+
+**Description:**
+Implement automatic distro list updates when a property's RM assignment changes.
+
+**Current state:** `recipientsElevat3` and `recipientsClients` exist as jsonb fields on properties. No automation on RM change.
+
+**Required changes:**
+
+1. In the property update service, detect when `rmOwnerId` changes
+2. When triggered:
+   - Add new RM's email to distro list
+   - Look up new RM's `reports_to_user_id` to add Senior RM's email
+   - Always ensure `RM@elv3.com` is in the list
+3. Optionally remove old RM's email (or flag for manual review)
+
+**Acceptance Criteria:**
+- Changing rmOwnerId on a property auto-updates recipientsElevat3
+- Senior RM email is auto-added
+- RM@elv3.com is always present
+- Works for both single property updates and bulk reassignments
+
+---
+
+### SUBTASK 7: [FE] Update Role System & Auth Context
+
+**Type:** Frontend
+**Priority:** Highest (blocks all FE work)
+**Story Points:** 3
+
+**Description:**
+Update the frontend role system to match the new backend roles.
+
+**Current state:**
+- `AuthContext.jsx` stores user with `role` field
+- `RoleBasedRoute.jsx` checks `user.role` against `['Administrator', 'Moderator']`
+- Sidebar conditionally renders with `['Administrator', 'Moderator'].includes(user?.role)`
+
+**Required changes:**
+
+1. Update all role string references throughout the codebase:
+   - `'Administrator'` to `'ADMIN'`
+   - `'Moderator'` to `'TEAM_LEAD'`
+   - `'User'` to `'TEAM_MEMBER'`
+   - `'Guest'` to `'SO_USER'`
+2. Create a role constants file (e.g., `src/constants/roles.js`) with role enum and helper functions:
+   - `isAdmin(role)`, `isTeamLead(role)`, `isInternal(role)`, `canManageUsers(role)`
+3. Update `RoleBasedRoute.jsx` to use new role constants
+4. Update `UserBasedRoute.jsx` if needed
+5. Update sidebar navigation conditions for new roles
+6. Update user object to include `reports_to_user_id`
+
+**Acceptance Criteria:**
+- All role checks use new role values
+- RoleBasedRoute works with new roles
+- Sidebar shows correct items per role
+- No hardcoded role strings remain
+
+---
+
+### SUBTASK 8: [FE] Admin Dashboard — User Management Panel
+
+**Type:** Frontend
+**Priority:** High
+**Story Points:** 8
+
+**Description:**
+Build the User Management section of the Admin Dashboard as shown in the mockups (`admin-dashboard-table.png`, `admin-dashboard-grid.png`).
+
+**Current state:** Basic user list at `/script/accounts` using MUI DataGrid with simple CRUD. No role filtering, no status column, no last login display.
+
+**Required changes:**
+
+1. **User Management Panel** (top section of Admin Dashboard):
+   - Header: "User Management" with "+ Add User" button (primary, blue)
+   - Search bar with text input
+   - Role filter dropdown ("All Roles")
+   - Table columns: Name, Email, Role (colored badge), Status (Active/Inactive toggle or badge), Last Login, Actions (edit pencil icon, delete trash icon)
+2. **Create User Dialog/Form:**
+   - Fields: Name, Email address (login ID), Password, Senior RM (select from TEAM_LEAD list — only if role is TEAM_MEMBER), Role (dropdown: ADMIN, TEAM_LEAD, TEAM_MEMBER, SO_USER)
+   - Validation: email unique, required fields
+3. **Edit User Dialog/Form:**
+   - Same fields as create (password optional on edit)
+   - Property assignment section (per brand)
+4. **Delete User** — confirmation dialog
+5. **Password Reset** — admin can trigger reset for any user
+
+**Acceptance Criteria:**
+- Matches mockup layout
+- Search filters users by name/email
+- Role filter works
+- CRUD operations work with role-scoped API
+- TEAM_LEAD users only see/manage their subordinates
+- Last login column populated
+
+---
+
+### SUBTASK 9: [FE] Admin Dashboard — Hotels Section (Table View)
+
+**Type:** Frontend
+**Priority:** High
+**Story Points:** 8
+
+**Description:**
+Build the Hotels section of the Admin Dashboard in table view, grouped by brand (as shown in `admin-dashboard-table.png`).
+
+**Required changes:**
+
+1. **Hotels section** below User Management:
+   - Grouped by brand: "Hilton", "IHG", "Choice Hotels" etc.
+   - Each brand header shows: brand name, property count badge, room count badge
+   - Search bar + Status filter ("All Status") + Role filter ("All Roles") per brand
+   - Scrollable sections, expandable/collapsible per brand
+2. **Hotel Table columns** (per mockup):
+   - Property Name, Owner/Mgt Group, Property Code, Capacity, Reward Rate, Active (Yes/No), Lighthouse (Yes/No), PMS, Template, Backup Template, Start Date, End Date, RM Owner, Distro Emails, Actions (edit, view)
+3. **Pagination** per brand section
+4. **"Bulk Search"** button in header area
+5. **Edit Hotel** — inline or dialog for editing property fields
+6. **Add Hotel** — ADMIN only, form with all required fields per the data model (property name, ownership group, brand, assigned RM, distro email list, capacity, reward rate, active, lighthouse, PMS, template, backup template, start date, end date)
+
+**Acceptance Criteria:**
+- Hotels grouped by brand with correct counts
+- Table columns match mockup
+- Search/filter within each brand works
+- Pagination works
+- Edit property opens form with all fields
+- Add hotel only visible to ADMIN role
+- New fields (template, backup_template, start_date, end_date) displayed and editable
+
+---
+
+### SUBTASK 10: [FE] Admin Dashboard — Hotels Section (Grid/Card View)
+
+**Type:** Frontend
+**Priority:** High
+**Story Points:** 5
+
+**Description:**
+Build the grid/card view for the Hotels section (as shown in `admin-dashboard-grid.png`). This is an alternate view alongside the table view.
+
+**Required changes:**
+
+1. **View toggle** — Table view / Grid view switcher
+2. **Property Card layout** per mockup:
+   - Header: Property name + "ACTIVE"/"INACTIVE" badge (green/red)
+   - Fields displayed: Capacity, PMS, Lighthouse (Yes/No), Reward Rate, Template, Backup Template, Start Date
+   - RM Owner section: email addresses (elevat3 + client)
+   - Team Member section: name + email
+   - Edit icon (pencil) on each card
+3. **Card grid**: responsive layout, 3-4 cards per row
+4. **Pagination**: "1 of 13" style with prev/next
+5. **Same brand grouping** as table view
+6. **Same search/filter** controls apply to both views
+
+**Acceptance Criteria:**
+- Toggle between table and grid view preserves filters
+- Card displays all required fields
+- Active/Inactive badge color coding
+- Responsive grid layout
+- Pagination works per brand
+- Edit action navigates to same edit form as table view
+
+---
+
+### SUBTASK 11: [FE] Property Assignment & Distro List UI
+
+**Type:** Frontend
+**Priority:** Medium
+**Story Points:** 5
+
+**Description:**
+Build UI for assigning properties to users and managing distro lists.
+
+**Current state:** `UpdateUserForm` in elevat3-ui has basic property assignment by brand. No distro list management UI.
+
+**Required changes:**
+
+1. **Property Assignment** (in Edit User form):
+   - Show available properties grouped by brand
+   - Drag-and-drop or checkbox-based assignment
+   - Scoped to role: ADMIN assigns to anyone, TEAM_LEAD assigns to subordinates only
+2. **Distro List Management** (in Edit Property form):
+   - Show current email list
+   - Add/remove emails manually
+   - Show auto-added entries (RM, Senior RM, RM@elv3.com) as non-removable/flagged
+   - Display which emails were auto-added vs manual
+3. **RM Assignment on Property:**
+   - Dropdown to select RM owner
+   - Changing RM triggers backend distro list automation
+   - Show current RM + Senior RM relationship
+
+**Acceptance Criteria:**
+- Properties assignable per role scoping
+- Distro list shows auto vs manual entries
+- Changing RM owner updates distro list automatically
+- RM@elv3.com cannot be removed from distro list
+
+---
+
+### SUBTASK 12: [FE] Forgot Password & Admin Password Reset
+
+**Type:** Frontend
+**Priority:** Medium
+**Story Points:** 3
+
+**Description:**
+Enhance password reset flows.
+
+**Current state:** Login page has password reset request/confirmation flow at `/login/password-reset-request`. No admin-initiated reset.
+
+**Required changes:**
+
+1. **Admin Password Reset:**
+   - In user management table, "Reset Password" action button
+   - ADMIN/TEAM_LEAD can trigger password reset email for a user
+   - Calls existing `PUT /auth/request-password-reset` with target user's email
+2. **Forgot Password (existing, verify working):**
+   - Login screen "Forgot Password?" link
+   - Sends reset email to user's address
+   - Token-based reset flow (already implemented, may need testing)
+
+**Acceptance Criteria:**
+- Admin can reset any user's password from dashboard
+- TEAM_LEAD can reset subordinates' passwords
+- User receives reset email
+- Self-service forgot password flow works end-to-end
+
+---
+
+### SUBTASK 13: [BE] API Tests — Authorization Rules
+
+**Type:** Backend / QA
+**Priority:** High
+**Story Points:** 5
+
+**Description:**
+Write comprehensive tests for all authorization rules to ensure no data leakage.
+
+**Test cases:**
+
+1. **SO_USER Isolation:**
+   - SO_USER fetches properties -> only sees assigned
+   - SO_USER attempts to view another user's property -> 403
+   - SO_USER attempts to create/edit users -> 403
+2. **TEAM_MEMBER Scoping:**
+   - Can view all internal properties -> 200
+   - Can edit assigned property -> 200
+   - Cannot edit unassigned property -> 403
+   - Cannot create users -> 403
+3. **TEAM_LEAD Scoping:**
+   - Can view all internal properties -> 200
+   - Can edit own property -> 200
+   - Can edit subordinate's property -> 200
+   - Cannot edit non-subordinate's property -> 403
+   - Can create TEAM_MEMBER in their pod -> 200
+   - Cannot create ADMIN -> 403
+4. **ADMIN:**
+   - Full access to all operations -> 200
+5. **Distro List Automation:**
+   - Change RM -> verify distro list updated correctly
+
+**Acceptance Criteria:**
+- All test cases pass
+- No data leakage between SO_USER tenants
+- Coverage for all endpoints in the permissions matrix
+
+---
+
+### SUBTASK 14: [FE/BE] End-to-End Integration Testing
+
+**Type:** QA
+**Priority:** Medium
+**Story Points:** 3
+
+**Description:**
+End-to-end testing of the complete user management flow.
+
+**Test scenarios:**
+
+1. ADMIN creates a new TEAM_LEAD -> TEAM_LEAD logs in -> sees correct dashboard
+2. TEAM_LEAD creates a TEAM_MEMBER -> assigns properties -> TEAM_MEMBER sees only assigned for edit
+3. ADMIN creates SO_USER -> assigns hotels -> SO_USER sees only their hotels
+4. TEAM_LEAD edits subordinate's property -> success
+5. TEAM_MEMBER tries to edit unassigned property -> blocked
+6. SO_USER tries to access another tenant's data -> blocked
+7. Admin resets user password -> user can log in with new password
+8. Change RM on property -> distro list auto-updates
+9. Toggle table/grid view -> data consistent
+10. Search and filter users/hotels -> correct results
+
+---
+
+## Suggested Sprint Breakdown
+
+### Sprint 1 — Foundation (Subtasks 1, 2, 3, 7)
+
+- DB migrations for users + properties
+- Authorization middleware overhaul
+- FE role system update
+- *Everything else is blocked until these are done*
+
+### Sprint 2 — Core APIs + Admin UI (Subtasks 4, 5, 8)
+
+- User CRUD with role scoping
+- Property API with role scoping
+- Admin Dashboard — User Management panel
+
+### Sprint 3 — Hotel UI + Features (Subtasks 9, 10, 11, 6)
+
+- Hotels table view
+- Hotels grid/card view
+- Property assignment & distro list UI
+- Distro list backend automation
+
+### Sprint 4 — Polish + Testing (Subtasks 12, 13, 14)
+
+- Password reset flows
+- Authorization tests
+- E2E integration testing
+
+---
+
+## Dependencies
+
+- Subtasks 1, 2 must complete before 3, 4, 5
+- Subtask 3 must complete before 4, 5
+- Subtask 7 must complete before 8, 9, 10, 11, 12
+- Subtask 6 should complete before 11
+
+## Risks
+
+- **Data migration:** Mapping existing roles to new roles needs careful handling for production
+- **Breaking changes:** All existing API consumers will need to handle new role values
+- **SO_USER tenant isolation:** Must be thoroughly tested — data leakage is a security/business risk
+- **Existing Moderator/Guest users:** Need a migration plan for any edge cases
+
+## Total Estimated Story Points: ~82
+
+| Category | Subtasks | Points |
+| --- | --- | --- |
+| Backend Schema | 1, 2 | 8 |
+| Backend Auth/API | 3, 4, 5, 6 | 21 |
+| Frontend Core | 7 | 3 |
+| Frontend UI | 8, 9, 10, 11, 12 | 29 |
+| Testing | 13, 14 | 8 |
